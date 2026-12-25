@@ -1,7 +1,9 @@
 import asyncio
 import logging
 import os
-import sqlite3
+import psycopg
+from psycopg.rows import dict_row
+import json
 import uuid
 from datetime import datetime, timezone
 from typing import Optional
@@ -15,7 +17,7 @@ from telegram.ext import Application, CallbackQueryHandler, CommandHandler, Cont
 load_dotenv()
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger(__name__)
-BOT_TOKEN = os.getenv("BOT_TOKEN", "8806653336:AAFJtCSJbICLlsT2TfZROnNZJnnGHFMxuRI").strip()
+BOT_TOKEN = os.environ["BOT_TOKEN"].strip()
 ADMIN_ID = int(os.getenv("ADMIN_TELEGRAM_ID", "8646015281"))
 DB_PATH = os.getenv("DB_PATH", "bot.sqlite3")
 MP_BASE = "https://api.mercadopago.com"
@@ -24,19 +26,39 @@ P_NAME, P_PRICE, P_DESC, P_PHOTO, P_STOCK_MODE, P_STOCK = range(6)
 QTY, STOCK_ADD, CPF, MP_CODE, MP_PUBLIC, MP_PRIVATE, MI_CODE, MI_PUBLIC, MI_PRIVATE = range(10, 19)
 
 
-def db():
-    c = sqlite3.connect(DB_PATH); c.row_factory = sqlite3.Row; return c
+class Row(dict):
+    def __getitem__(self, key):
+        return list(self.values())[key] if isinstance(key, int) else super().__getitem__(key)
 
+def row_factory(cursor):
+    names = [c.name for c in cursor.description] if cursor.description else []
+    return lambda values: Row(zip(names, values))
+
+class DB:
+    def __enter__(self):
+        self.c = psycopg.connect(os.environ['DATABASE_URL'], row_factory=row_factory)
+        return self
+    def __exit__(self, *args):
+        try: self.c.__exit__(*args)
+        finally: self.c.close()
+    def execute(self, sql, args=()):
+        sql = sql.replace('?', '%s')
+        if sql.startswith('INSERT OR REPLACE INTO settings'):
+            sql = 'INSERT INTO settings(key,value) VALUES(%s,%s) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value'
+        return self.c.execute(sql, args)
+    def executemany(self, sql, args):
+        with self.c.cursor() as cur: cur.executemany(sql.replace('?', '%s'), args)
+
+def db(): return DB()
 
 def init_db():
     with db() as c:
-        c.executescript("""
-        CREATE TABLE IF NOT EXISTS products(id INTEGER PRIMARY KEY AUTOINCREMENT,name TEXT NOT NULL,price_cents INTEGER NOT NULL,description TEXT NOT NULL,photo_file_id TEXT,stock_mode TEXT NOT NULL DEFAULT 'finite',active INTEGER NOT NULL DEFAULT 1,created_at TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS stock(id INTEGER PRIMARY KEY AUTOINCREMENT,product_id INTEGER NOT NULL,content TEXT NOT NULL,delivered INTEGER NOT NULL DEFAULT 0,FOREIGN KEY(product_id) REFERENCES products(id));
-        CREATE TABLE IF NOT EXISTS orders(id TEXT PRIMARY KEY,product_id INTEGER NOT NULL,buyer_id INTEGER NOT NULL,quantity INTEGER NOT NULL,total_cents INTEGER NOT NULL,status TEXT NOT NULL,payment_id TEXT,created_at TEXT NOT NULL,FOREIGN KEY(product_id) REFERENCES products(id));
-        CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);
-        """)
-
+        c.execute("CREATE TABLE IF NOT EXISTS products(id SERIAL PRIMARY KEY,name TEXT NOT NULL,price_cents INTEGER NOT NULL,description TEXT NOT NULL,photo_file_id TEXT,stock_mode TEXT NOT NULL DEFAULT 'finite',active INTEGER NOT NULL DEFAULT 1,created_at TEXT NOT NULL)")
+        c.execute("CREATE TABLE IF NOT EXISTS stock(id SERIAL PRIMARY KEY,product_id INTEGER NOT NULL REFERENCES products(id),content TEXT NOT NULL,delivered INTEGER NOT NULL DEFAULT 0)")
+        c.execute("CREATE TABLE IF NOT EXISTS orders(id TEXT PRIMARY KEY,product_id INTEGER NOT NULL REFERENCES products(id),buyer_id BIGINT NOT NULL,quantity INTEGER NOT NULL,total_cents INTEGER NOT NULL,status TEXT NOT NULL,payment_id TEXT,created_at TEXT NOT NULL)")
+        c.execute("CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL)")
+        c.execute("CREATE TABLE IF NOT EXISTS sessions(id BIGINT PRIMARY KEY,data TEXT NOT NULL)")
+        c.execute("ALTER TABLE orders ADD COLUMN IF NOT EXISTS gateway TEXT")
 
 def money(cents): return f"R$ {cents / 100:.2f}".replace('.', ',')
 def is_admin(update): return bool(update.effective_user and update.effective_user.id == ADMIN_ID)
@@ -113,7 +135,9 @@ async def buttons(update, context):
 
 
 async def text_flow(update, context):
-    state = context.user_data.get('state'); text = (update.message.text or '').strip()
+    state = context.user_data.get('state')
+    if state not in (QTY, CPF) and not is_admin(update): return
+    text = (update.message.text or '').strip()
     if state == QTY:
         try: qty = int(text); assert qty > 0
         except: return await update.message.reply_text('Digite uma quantidade inteira maior que zero.')
@@ -129,8 +153,9 @@ async def text_flow(update, context):
         pid, qty = context.user_data['buy_product'], context.user_data['buy_quantity']
         with db() as c: p = c.execute('SELECT * FROM products WHERE id=? AND active=1', (pid,)).fetchone()
         order = str(uuid.uuid4())
-        with db() as c: c.execute("INSERT INTO orders VALUES(?,?,?,?,?,'pending',NULL,?)", (order,pid,update.effective_user.id,qty,p['price_cents']*qty,datetime.now(timezone.utc).isoformat()))
-        payment = await (create_mp_payment(order, p['name'], p['price_cents']*qty, update.effective_user.full_name, cpf) if mp_ready() else create_mistic_payment(order, p['name'], p['price_cents']*qty, update.effective_user.full_name, cpf))
+        gateway = setting("gateway") or ("mercadopago" if mp_ready() else "misticpay")
+        with db() as c: c.execute("INSERT INTO orders(id,product_id,buyer_id,quantity,total_cents,status,payment_id,created_at,gateway) VALUES(?,?,?,?,?,'pending',NULL,?,?)", (order,pid,update.effective_user.id,qty,p['price_cents']*qty,datetime.now(timezone.utc).isoformat(), gateway))
+        payment = await (create_mp_payment(order, p['name'], p['price_cents']*qty, update.effective_user.full_name, cpf) if gateway == "mercadopago" else create_mistic_payment(order, p['name'], p['price_cents']*qty, update.effective_user.full_name, cpf))
         if not payment: return await update.message.reply_text('Não foi possível criar o pagamento. Verifique o Access Token do Mercado Pago.')
         context.user_data.clear(); await update.message.reply_text(f"Pedido: {order}\nValor: {money(p['price_cents']*qty)}\n\nPague pelo PIX abaixo:\n{payment}\n\nO estoque será enviado automaticamente após a aprovação.")
     elif state == MP_CODE and is_admin(update): context.user_data['mp_code'] = text; context.user_data['state'] = MP_PRIVATE; await update.message.reply_text('Digite o Access Token de pagamento do Mercado Pago:')
@@ -166,17 +191,17 @@ async def photo_flow(update, context):
 async def finish_product(update,context,stock_text):
     d=context.user_data
     with db() as c:
-        cur=c.execute('INSERT INTO products(name,price_cents,description,photo_file_id,stock_mode,created_at) VALUES(?,?,?,?,?,?)',(d['name'],d['price'],d['desc'],d.get('photo'),d['mode'],datetime.now(timezone.utc).isoformat())); pid=cur.lastrowid
+        cur=c.execute('INSERT INTO products(name,price_cents,description,photo_file_id,stock_mode,created_at) VALUES(?,?,?,?,?,?) RETURNING id',(d['name'],d['price'],d['desc'],d.get('photo'),d['mode'],datetime.now(timezone.utc).isoformat())); pid=cur.fetchone()[0]
         if d['mode']=='finite': c.executemany('INSERT INTO stock(product_id,content) VALUES(?,?)',[(pid,x) for x in stock_text.split('¢') if x.strip()])
     context.user_data.clear(); await update.message.reply_text('Produto criado com sucesso.',reply_markup=admin_keyboard())
 
 
 async def create_mp_payment(order, description, cents, name, cpf):
     headers={'Authorization':f"Bearer {setting('mp_access_token')}",'Content-Type':'application/json','X-Idempotency-Key':order}
-    payload={'transaction_amount':cents/100,'description':description,'payment_method_id':'pix','payer':{'email':f'telegram-{order[:12]}@example.com','first_name':name[:60],'identification':{'type':'CPF','number':cpf}}}
+    payload={'transaction_amount':cents/100,'description':description,'payment_method_id':'pix','external_reference':order,'notification_url':os.environ['PUBLIC_URL'].rstrip('/')+'/payment','payer':{'email':f'telegram-{order[:12]}@example.com','first_name':name[:60],'identification':{'type':'CPF','number':cpf}}}
     async with httpx.AsyncClient(timeout=25) as client:
         r=await client.post(MP_BASE+'/v1/payments',json=payload,headers=headers)
-        if r.status_code >= 300: log.error('Mercado Pago %s: %s',r.status_code,r.text); return None
+        if r.status_code >= 300: log.error('Mercado Pago HTTP %s',r.status_code); return None
         data=r.json(); payment_id=str(data['id'])
     with db() as c: c.execute('UPDATE orders SET payment_id=? WHERE id=?',(payment_id,order))
     return data.get('point_of_interaction',{}).get('transaction_data',{}).get('qr_code') or data.get('point_of_interaction',{}).get('transaction_data',{}).get('ticket_url')
@@ -187,7 +212,7 @@ async def create_mistic_payment(order, description, cents, name, cpf):
     headers={'ci':setting('mi_public_id'),'cs':setting('mi_private_id'),'Content-Type':'application/json'}
     async with httpx.AsyncClient(timeout=25) as client:
         r=await client.post(MISTIC_BASE+'/transactions/create',json=payload,headers=headers)
-        if r.status_code >= 300: log.error('MisticPay %s: %s',r.status_code,r.text); return None
+        if r.status_code >= 300: log.error('MisticPay HTTP %s',r.status_code); return None
         data=r.json().get('data',r.json()); payment_id=str(data.get('transactionId',order))
     with db() as c: c.execute('UPDATE orders SET payment_id=? WHERE id=?',(payment_id,order))
     return data.get('copyPaste') or data.get('qrcodeUrl') or data.get('qrCodeBase64')
@@ -197,7 +222,7 @@ async def check_payments(context):
     with db() as c: orders=c.execute("SELECT * FROM orders WHERE status='pending' AND payment_id IS NOT NULL").fetchall()
     async with httpx.AsyncClient(timeout=20) as client:
         for o in orders:
-            if setting('gateway') == 'misticpay':
+            if o['gateway'] == 'misticpay':
                 r=await client.post(MISTIC_BASE+'/transactions/check',json={'transactionId':o['payment_id']},headers={'ci':setting('mi_public_id'),'cs':setting('mi_private_id'),'Content-Type':'application/json'})
                 status=r.json().get('transaction',{}).get('transactionState') if r.status_code == 200 else None
                 approved=status == 'COMPLETO'
@@ -212,13 +237,14 @@ async def check_payments(context):
 
 async def deliver_order(context, order_id):
     with db() as c:
-        o=c.execute('SELECT * FROM orders WHERE id=? AND status=\'pending\'',(order_id,)).fetchone()
+        o=c.execute('SELECT * FROM orders WHERE id=? AND status=\'pending\' FOR UPDATE',(order_id,)).fetchone()
         if not o: return
         if o['quantity'] > c.execute('SELECT COUNT(*) FROM stock WHERE product_id=? AND delivered=0',(o['product_id'],)).fetchone()[0] and c.execute('SELECT stock_mode FROM products WHERE id=?',(o['product_id'],)).fetchone()['stock_mode']=='finite': return
         items=[]
         p=c.execute('SELECT name,stock_mode FROM products WHERE id=?',(o['product_id'],)).fetchone()
         if p['stock_mode']=='finite':
-            rows=c.execute('SELECT id,content FROM stock WHERE product_id=? AND delivered=0 ORDER BY id LIMIT ?',(o['product_id'],o['quantity'])).fetchall()
+            rows=c.execute('SELECT id,content FROM stock WHERE product_id=? AND delivered=0 ORDER BY id LIMIT ? FOR UPDATE',(o['product_id'],o['quantity'])).fetchall()
+            if len(rows) != o['quantity']: return
             for row in rows: c.execute('UPDATE stock SET delivered=1 WHERE id=?',(row['id'],)); items.append(row['content'])
         c.execute("UPDATE orders SET status='approved' WHERE id=?",(order_id,))
     text='\n'.join(items) if items else 'Produto digital liberado. Consulte o administrador para a entrega.'
@@ -228,25 +254,11 @@ async def deliver_order(context, order_id):
 async def errors(update, context): log.exception('Erro no bot',exc_info=context.error)
 
 
-async def payment_monitor(app):
-    while True:
-        try:
-            await check_payments(type('Ctx', (), {'bot': app.bot})())
-        except Exception:
-            log.exception('Erro no monitor de pagamentos')
-        await asyncio.sleep(15)
-
-
-async def on_startup(app):
-    app.bot_data['payment_monitor_task'] = asyncio.create_task(payment_monitor(app))
-
-
-async def on_shutdown(app):
-    task = app.bot_data.pop('payment_monitor_task', None)
-    if task:
-        task.cancel()
-
-def main():
-    if not BOT_TOKEN: raise SystemExit('Configure BOT_TOKEN no AppMint')
-    init_db(); app=Application.builder().token(BOT_TOKEN).post_init(on_startup).post_shutdown(on_shutdown).build(); app.add_handler(CommandHandler('start',start)); app.add_handler(CallbackQueryHandler(buttons)); app.add_handler(MessageHandler(filters.PHOTO,photo_flow)); app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND,text_flow)); app.add_error_handler(errors); app.run_polling(allowed_updates=Update.ALL_TYPES)
-if __name__=='__main__': main()
+def build_app():
+    app=Application.builder().token(BOT_TOKEN).build()
+    app.add_handler(CommandHandler('start',start))
+    app.add_handler(CallbackQueryHandler(buttons))
+    app.add_handler(MessageHandler(filters.PHOTO,photo_flow))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND,text_flow))
+    app.add_error_handler(errors)
+    return app
